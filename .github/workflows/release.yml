@@ -1,0 +1,120 @@
+name: Build releases
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows 32-bit
+            os: windows-2022
+            target: i686-pc-windows-msvc
+            archive: windows-x86
+            rustflags: '-C target-feature=+crt-static'
+          - name: Windows 64-bit
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: windows-x64
+            rustflags: '-C target-feature=+crt-static'
+          - name: Linux 64-bit
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: linux-x64
+            rustflags: ''
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_ARCHIVE: ${{ matrix.archive }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libudev-dev libx11-dev libxkbcommon-dev libwayland-dev libegl1-mesa-dev libgl1-mesa-dev
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy --target "$RELEASE_TARGET"
+          rustup default 1.100.0
+      - name: Check version tag
+        shell: python
+        run: |
+          import os, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path('Cargo.toml').read_text())['package']['version']
+          ref = os.environ['GITHUB_REF']
+          if ref.startswith('refs/tags/') and ref != f'refs/tags/v{version}':
+              raise SystemExit(f'Tag must match Cargo.toml version: v{version}')
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Unit tests
+        run: cargo test --locked --target ${{ matrix.target }} --lib
+      - name: Clippy
+        run: cargo clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
+      - name: Release build
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package
+        shell: python
+        run: |
+          import os, shutil, tarfile, zipfile, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path('Cargo.toml').read_text())['package']['version']
+          target = os.environ['RELEASE_TARGET']
+          name = f"serial-monitor-v{version}-{os.environ['RELEASE_ARCHIVE']}"
+          stage = Path('package') / name
+          stage.mkdir(parents=True)
+          binary = 'serial-monitor.exe' if 'windows' in target else 'serial-monitor'
+          shutil.copy2(Path('target') / target / 'release' / binary, stage / binary)
+          shutil.copy2('README.md', stage / 'README.md')
+          out = Path('release-assets')
+          out.mkdir()
+          if 'windows' in target:
+              with zipfile.ZipFile(out / f'{name}.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
+                  for path in stage.iterdir():
+                      archive.write(path, f'{name}/{path.name}')
+          else:
+              (stage / binary).chmod(0o755)
+              with tarfile.open(out / f'{name}.tar.gz', 'w:gz') as archive:
+                  archive.add(stage, arcname=name)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.archive }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  release:
+    name: Prepare draft release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: release-assets
+        run: sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release-assets/* \
+            --verify-tag --draft --generate-notes --title "Serial Monitor $GITHUB_REF_NAME"
