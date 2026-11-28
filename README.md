@@ -41,7 +41,8 @@ macOS: install Apple's command line tools with `xcode-select --install`, install
 - Ordered include/exclude/highlight rules with case sensitivity, regex validation, colors, match counts and JSON presets. Default rules highlight ERROR, WARN and INFO.
 - Continuous append logging and filtered export, optional timestamps and size rotation; disk I/O runs on a dedicated thread and errors appear in the interface.
 - Text/hex sending, LF/CR/CRLF endings, 100-entry up/down send history, DTR and RTS.
-- Search with previous/next navigation; click lines to select and Command/Ctrl-click to select multiple, then **Copy selected**.
+- Search the displayed log with previous/next navigation. Drag over text and press Ctrl+C (Command+C on macOS) to copy that portion. For full lines, click to select, use Ctrl/Command-click to select multiple, and choose **Copy selected lines** from the **Log menu**.
+- Choose **Copy selected lines as hex** in the **Log menu** to copy the original payload bytes as space-separated hex, one row per selected line. Line endings used to split the stream are removed before storage.
 - RX/TX bytes, receive rate and uptime; persisted connection settings, filters, theme and font. Eframe persists window geometry.
 - ANSI SGR basic foreground and RGB color rendering. Unsupported CSI controls are stripped; this is a line monitor rather than a terminal emulator.
 

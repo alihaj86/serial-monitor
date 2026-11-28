@@ -1,6 +1,7 @@
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, TextStyle};
 
 pub const ACCENT: Color32 = Color32::from_rgb(45, 212, 191);
+const PRIMARY_TEXT: Color32 = Color32::from_rgb(9, 42, 40);
 
 #[derive(Clone, Copy)]
 pub enum Icon {
@@ -25,11 +26,10 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -
     let center = response.rect.center();
     let stroke = Stroke::new(
         1.6_f32,
-        if selected {
-            ACCENT
-        } else {
-            ui.visuals().text_color()
-        },
+        ui.style()
+            .interact_selectable(&response, selected)
+            .fg_stroke
+            .color,
     );
     let line = |a: [f32; 2], b: [f32; 2]| {
         ui.painter().line_segment(
@@ -149,13 +149,23 @@ pub fn theme(ctx: &egui::Context, dark: bool) {
     });
 }
 
-pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32, filled: bool) {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.13))
         .corner_radius(20)
         .inner_margin(egui::Margin::symmetric(10, 5))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(12.0).color(color));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                if filled {
+                    ui.painter().circle_filled(rect.center(), 3.5, color);
+                } else {
+                    ui.painter()
+                        .circle_stroke(rect.center(), 3.0, Stroke::new(1.0_f32, color));
+                }
+                ui.label(RichText::new(text).size(12.0).color(color));
+            });
         });
 }
 
@@ -168,11 +178,46 @@ pub fn metric(ui: &mut egui::Ui, label: &str, value: String) {
 }
 
 pub fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(
-        RichText::new(text)
-            .color(Color32::from_rgb(9, 42, 40))
-            .strong(),
-    )
-    .fill(ACCENT)
-    .min_size(egui::vec2(96.0, 34.0))
+    egui::Button::new(RichText::new(text).color(PRIMARY_TEXT).strong())
+        .fill(ACCENT)
+        .min_size(egui::vec2(96.0, 34.0))
+}
+
+pub fn send_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let response = ui.add(primary("Send"));
+        let tip = response.rect.right_center() - egui::vec2(15.0, 0.0);
+        let stroke = Stroke::new(1.6_f32, PRIMARY_TEXT);
+        ui.painter()
+            .line_segment([tip - egui::vec2(10.0, 0.0), tip], stroke);
+        ui.painter().add(egui::Shape::line(
+            vec![tip - egui::vec2(4.0, 4.0), tip, tip - egui::vec2(4.0, -4.0)],
+            stroke,
+        ));
+        response
+    })
+    .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_button_paints_an_arrow_inside_the_button() {
+        let ctx = egui::Context::default();
+        let mut button = egui::Rect::NOTHING;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                button = send_button(ui, true).rect;
+            });
+        });
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Path(arrow)
+                if arrow.points.len() == 3
+                    && arrow.points.iter().all(|&point| button.contains(point))
+                    && arrow.points[1].x > arrow.points[0].x
+                    && arrow.points[1].x > arrow.points[2].x)
+        }));
+    }
 }

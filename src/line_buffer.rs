@@ -9,7 +9,9 @@ pub struct LineBuffer {
 impl LineBuffer {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         let mut lines = Vec::new();
-        self.last = Some(Instant::now());
+        if !bytes.is_empty() {
+            self.last = Some(Instant::now());
+        }
         for &b in bytes {
             if b == b'\n' && self.after_cr {
                 self.after_cr = false;
@@ -70,5 +72,13 @@ mod tests {
             LineBuffer::default().push(b"\n\r\n"),
             vec![Vec::<u8>::new(), Vec::new()]
         );
+    }
+    #[test]
+    fn empty_read_does_not_delay_partial_line_after_crlf() {
+        let mut buffer = LineBuffer::default();
+        assert_eq!(buffer.push(b"first\r\nsecond"), vec![b"first".to_vec()]);
+        buffer.last = Some(Instant::now() - Duration::from_secs(1));
+        assert!(buffer.push(b"").is_empty());
+        assert_eq!(buffer.flush(false), Some(b"second".to_vec()));
     }
 }

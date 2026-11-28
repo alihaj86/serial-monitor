@@ -7,7 +7,9 @@ use crate::{
 };
 use eframe::egui::{self, Color32};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, VecDeque},
+    fmt::Write as _,
     time::{Duration, Instant},
 };
 struct Line {
@@ -18,6 +20,18 @@ struct Line {
     color: Option<[u8; 3]>,
     visible: bool,
 }
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len().saturating_mul(3));
+    for (index, byte) in bytes.iter().enumerate() {
+        if index != 0 {
+            hex.push(' ');
+        }
+        write!(hex, "{byte:02X}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
 pub struct Monitor {
     settings: Settings,
     worker: Option<Worker>,
@@ -56,8 +70,7 @@ pub struct Monitor {
     history: Vec<String>,
     history_pos: usize,
     search: String,
-    search_index: usize,
-    search_target: Option<usize>,
+    search_match: Option<u64>,
     logging: bool,
     log_filtered: bool,
     log_time: bool,
@@ -117,8 +130,7 @@ impl Monitor {
             history: Vec::new(),
             history_pos: 0,
             search: String::new(),
-            search_index: usize::MAX,
-            search_target: None,
+            search_match: None,
             logging: false,
             log_filtered: false,
             log_time: true,
@@ -216,11 +228,7 @@ impl Monitor {
     }
     fn display(&self, l: &Line) -> String {
         if self.hex {
-            let hex = l
-                .bytes
-                .iter()
-                .map(|b| format!("{b:02X} "))
-                .collect::<String>();
+            let hex = hex_bytes(&l.bytes);
             let ascii = l
                 .bytes
                 .iter()
@@ -237,6 +245,18 @@ impl Monitor {
             l.bytes.iter().map(|b| char::from(*b)).collect()
         } else {
             l.text.clone()
+        }
+    }
+    fn log_text<'a>(&self, line: &'a Line) -> Cow<'a, str> {
+        let text = if self.hex || self.latin {
+            Cow::Owned(self.display(line))
+        } else {
+            Cow::Borrowed(line.text.as_str())
+        };
+        if self.settings.timestamps {
+            Cow::Owned(format!("[{}] {text}", line.time))
+        } else {
+            text
         }
     }
     fn send_data(&mut self) {
@@ -494,22 +514,30 @@ impl Monitor {
             self.export();
             ui.close_menu();
         }
-        if ui
-            .add_enabled(
-                !self.selected.is_empty(),
-                egui::Button::new("Copy selected lines"),
-            )
-            .clicked()
-        {
-            ctx.copy_text(
-                self.lines
-                    .iter()
-                    .filter(|l| self.selected.contains(&l.id))
-                    .map(|l| self.display(l))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-            ui.close_menu();
+        for (label, raw_hex) in [
+            ("Copy selected lines", false),
+            ("Copy selected lines as hex", true),
+        ] {
+            if ui
+                .add_enabled(!self.selected.is_empty(), egui::Button::new(label))
+                .clicked()
+            {
+                ctx.copy_text(
+                    self.lines
+                        .iter()
+                        .filter(|line| self.selected.contains(&line.id))
+                        .map(|line| {
+                            if raw_hex {
+                                hex_bytes(&line.bytes)
+                            } else {
+                                self.display(line)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                ui.close_menu();
+            }
         }
         if ui
             .checkbox(&mut self.logging, "Record incoming data to file…")
@@ -715,12 +743,9 @@ impl eframe::App for Monitor {
                     };
                     crate::ui::badge(
                         ui,
-                        &format!(
-                            "{}  {}",
-                            if self.connected { "●" } else { "○" },
-                            self.status.to_uppercase()
-                        ),
+                        &self.status.to_uppercase(),
                         status_color,
+                        self.connected,
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("Settings", |ui| {
@@ -852,9 +877,7 @@ impl eframe::App for Monitor {
                                 ui.selectable_value(&mut self.ending, i, *s);
                             }
                         });
-                    if ui
-                        .add_enabled(self.connected, crate::ui::primary("Send →"))
-                        .clicked()
+                    if crate::ui::send_button(ui, self.connected).clicked()
                         || (self.connected
                             && response.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter)))
@@ -873,38 +896,76 @@ impl eframe::App for Monitor {
                 if ui.toggle_value(&mut self.paused,pause_label).on_hover_text("Pause the display; serial input and recording continue").changed() {self.pause_cutoff=self.next_id;}
                 ui.menu_button("Log menu",|ui|self.log_options(ui,ctx));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                    if self.logging {crate::ui::badge(ui,"●  RECORDING",crate::ui::ACCENT);}
+                    if self.logging {crate::ui::badge(ui,"RECORDING",crate::ui::ACCENT,true);}
                     else {ui.label(egui::RichText::new("LIVE STREAM").small().weak());}
                 });
             });
+            let display_len = if self.paused {
+                self.visible.partition_point(|i| self.lines[*i].id < self.pause_cutoff)
+            } else {
+                self.visible.len()
+            };
+            let mut search_target = None;
             {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Search");
-                    if ui.add(egui::TextEdit::singleline(&mut self.search).desired_width((ui.available_width()-240.0).clamp(140.0,420.0)).hint_text("Search log…  Ctrl+F").id(egui::Id::new("log_search"))).changed() {self.search_index=usize::MAX;}
-                    let previous = crate::ui::icon_button(ui,crate::ui::Icon::Up,"Previous search match",false).clicked();
-                    let next = crate::ui::icon_button(ui,crate::ui::Icon::Down,"Next search match",false).clicked();
-                    if crate::ui::icon_button(ui,crate::ui::Icon::Close,"Clear search",false).clicked() {self.search.clear();self.search_index=usize::MAX;}
-                    let hits = self
-                        .visible
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, i)| {
-                            !self.search.is_empty() && self.lines[**i]
-                                .text
-                                .to_lowercase()
-                                .contains(&self.search.to_lowercase())
-                        })
-                        .map(|(n, _)| n)
-                        .collect::<Vec<_>>();
+                    let search_width = (ui.available_width() - 200.0).clamp(140.0, 420.0);
+                    if ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .desired_width(search_width)
+                            .hint_text("Search log…  Ctrl+F")
+                            .id(egui::Id::new("log_search")),
+                    ).changed() {
+                        self.search_match = None;
+                    }
+                    let previous = crate::ui::icon_button(
+                        ui, crate::ui::Icon::Up, "Previous search match", false,
+                    ).clicked();
+                    let next = crate::ui::icon_button(
+                        ui, crate::ui::Icon::Down, "Next search match", false,
+                    ).clicked();
+                    if crate::ui::icon_button(ui, crate::ui::Icon::Close, "Clear search", false).clicked() {
+                        self.search.clear();
+                        self.search_match = None;
+                    }
+                    let query = self.search.to_lowercase();
+                    let mut hits = Vec::new();
+                    if !query.is_empty() {
+                        for (row, &index) in self.visible[..display_len].iter().enumerate() {
+                            let line = &self.lines[index];
+                            let text = self.log_text(line);
+                            let text = if self.ansi && !self.hex && text.contains('\u{1b}') {
+                                Cow::Owned(
+                                    crate::ansi::layout(&text, self.settings.font, Color32::WHITE).text,
+                                )
+                            } else {
+                                text
+                            };
+                            if text.to_lowercase().contains(&query) {
+                                hits.push((row, line.id));
+                            }
+                        }
+                    }
                     ui.label(format!("{} matches", hits.len()));
                     if !hits.is_empty() && (previous || next) {
-                        self.search_index = if previous {
-                            (self.search_index.min(hits.len()) + hits.len() - 1) % hits.len()
+                        let index = if previous {
+                            let before = self.search_match
+                                .map_or(0, |id| hits.partition_point(|&(_, hit)| hit < id));
+                            (before + hits.len() - 1) % hits.len()
                         } else {
-                            self.search_index.wrapping_add(1) % hits.len()
+                            self.search_match
+                                .map_or(0, |id| hits.partition_point(|&(_, hit)| hit <= id))
+                                % hits.len()
                         };
-                        self.search_target = Some(hits[self.search_index]);
+                        let (row, id) = hits[index];
+                        search_target = Some(row);
+                        self.search_match = Some(id);
                         self.auto = false;
+                    }
+                    if self.search_match.is_some_and(|id| {
+                        hits.binary_search_by_key(&id, |&(_, hit)| hit).is_err()
+                    }) {
+                        self.search_match = None;
                     }
                 });
             }
@@ -917,7 +978,7 @@ impl eframe::App for Monitor {
                 });
             }
             ui.separator();
-            if self.visible.is_empty() {
+            if display_len == 0 && !self.paused {
                 ui.add_space((ui.available_height()*0.25).max(12.0));
                 ui.vertical_centered(|ui| {
                     ui.heading(if self.lines.is_empty() {if self.connected {"Waiting for incoming data"}else {"Connect a device to get started"}}else {"No matching lines"});
@@ -928,40 +989,33 @@ impl eframe::App for Monitor {
                 });
                 return;
             }
-            // Console rows stay compact even though toolbar controls have larger hit targets.
-            let row_height = ui.fonts(|fonts|fonts.row_height(&egui::FontId::monospace(self.settings.font)))+4.0;
-            ui.spacing_mut().button_padding.y=2.0;
-            ui.spacing_mut().interact_size.y=row_height;
-            ui.spacing_mut().item_spacing.y=2.0;
+            // Match the physical-pixel rounding used by the text layout.
+            let scale = ctx.pixels_per_point();
+            let font_height = ui.fonts(|fonts| fonts.row_height(&egui::FontId::monospace(self.settings.font)));
+            let row_height = ((font_height + 4.0) * scale).ceil() / scale;
+            ui.spacing_mut().item_spacing.y = 2.0;
             let mut scroll = egui::ScrollArea::both()
                 .stick_to_bottom(self.auto)
                 .auto_shrink([false, false]);
-            if let Some(target) = self.search_target.take() {
-                scroll = scroll.vertical_scroll_offset(target as f32 * (row_height+ui.spacing().item_spacing.y));
-            }
             if self.paused {
                 ui.label("Display paused — input and file logging continue; old rows may expire at the buffer limit.");
             }
+            if let Some(target) = search_target {
+                let stride = row_height + ui.spacing().item_spacing.y;
+                let offset = (target as f32 * stride - ui.available_height() / 2.0).max(0.0);
+                scroll = scroll.scroll_offset(egui::vec2(0.0, offset));
+            }
             {
-                let display_len=if self.paused {self.visible.partition_point(|i|self.lines[*i].id<self.pause_cutoff)}else {self.visible.len()};
                 let output = scroll.show_rows(ui, row_height, display_len, |ui, range| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     for row in range {
                         let line = &self.lines[self.visible[row]];
-                        let text = format!(
-                            "{}{}",
-                            if self.settings.timestamps {
-                                format!("[{}] ", line.time)
-                            } else {
-                                String::new()
-                            },
-                            self.display(line)
-                        );
+                        let text = self.log_text(line);
                         let color = line
                             .color
                             .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
                             .unwrap_or(ui.visuals().text_color());
-                        let label = if self.ansi && !self.hex {
+                        let mut label = if self.ansi && !self.hex {
                             crate::ansi::layout(&text, self.settings.font, color)
                         } else {
                             let mut job = egui::text::LayoutJob::default();
@@ -976,7 +1030,22 @@ impl eframe::App for Monitor {
                             );
                             job
                         };
-                        let response = ui.selectable_label(self.selected.contains(&line.id), label);
+                        label.break_on_newline = false;
+                        label.first_row_min_height = row_height;
+                        let fill = if self.search_match == Some(line.id) {
+                            ui.visuals().selection.stroke.color.gamma_multiply(0.25)
+                        } else if self.selected.contains(&line.id) {
+                            ui.visuals().selection.bg_fill
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let response = ui.push_id(line.id, |ui| {
+                            egui::Frame::new().fill(fill).show(ui, |ui| {
+                                ui.add(egui::Label::new(label).extend().selectable(true))
+                            })
+                            .inner
+                        })
+                        .inner;
                         if response.clicked() {
                             if !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
                                 self.selected.clear();
@@ -999,5 +1068,55 @@ impl eframe::App for Monitor {
     }
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
         self.job(Job::Settings(self.settings.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::App;
+
+    #[test]
+    fn hex_preserves_nonprinting_and_invalid_utf8_bytes() {
+        assert_eq!(hex_bytes(b"A\0\t\x1b\x7f\xff"), "41 00 09 1B 7F FF");
+        assert_eq!(hex_bytes(b""), "");
+    }
+
+    #[test]
+    fn crlf_separated_lines_are_visible() {
+        let ctx = egui::Context::default();
+        let mut monitor = Monitor::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        monitor.settings = Settings::default();
+        monitor.settings.timestamps = false;
+        monitor.error.clear();
+        let (tx, _commands) = crossbeam_channel::bounded(4);
+        let (events, rx) = crossbeam_channel::bounded(4);
+        monitor.worker = Some(Worker { tx, rx });
+
+        let bytes = b"first line\r\nsecond line\r\nthird line";
+        let mut parser = crate::line_buffer::LineBuffer::default();
+        let mut lines = parser.push(bytes);
+        lines.extend(parser.flush(true));
+        events.send(Event::Lines(lines, bytes.len())).unwrap();
+
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| monitor.update(ctx, &mut eframe::Frame::_new_kittest()),
+        );
+        for expected in ["first line", "second line", "third line"] {
+            assert!(
+                output.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(text)
+                        if text.galley.text() == expected && clipped.clip_rect.contains(text.pos))
+                }),
+                "missing visible log row {expected}"
+            );
+        }
     }
 }
